@@ -37,6 +37,30 @@ export function AuthControls({ authenticated }: { authenticated: boolean }) {
   });
 
   useEffect(() => {
+    if (!authenticated) {
+      return;
+    }
+
+    let cancelled = false;
+    // Clear rejected cookies client-side, then refresh so the header matches.
+    fetch('/api/auth/session', { cache: 'no-store', credentials: 'same-origin' })
+      .then((response) => response.json().catch(() => null))
+      .then((payload: { authenticated?: boolean } | null) => {
+        if (cancelled || !payload || payload.authenticated !== false) {
+          return;
+        }
+        router.refresh();
+      })
+      .catch(() => {
+        // Keep the server-rendered auth state on probe failure.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authenticated, router]);
+
+  useEffect(() => {
     // LandingSignIn owns `auth` query UX on the public gate.
     if (onLandingGate) {
       return;

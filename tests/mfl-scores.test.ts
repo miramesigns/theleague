@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { fetchMflExport } from '../lib/mfl.ts';
 import {
+  AUTH_REQUIRED_SCORES_MESSAGE,
   deriveStarterPhaseSummary,
   estimateMflStyleWinChances,
   LIVE_SCORES_ERROR_MESSAGE,
@@ -10,8 +11,13 @@ import {
   loadScoreboardState,
   parseMflStatProjections,
   resolvePrimaryFranchiseId,
+  SESSION_EXPIRED_SCORES_MESSAGE,
   type MatchupTeam,
 } from '../lib/mfl-scores.ts';
+import {
+  hasNonEmptySessionCookie,
+  resolveAuthenticatedSession,
+} from '../lib/mfl-session-validity.ts';
 
 const baseEnv = {
   ...process.env,
@@ -623,11 +629,39 @@ test('loadScoreboardState returns a visible error state when live data fails', a
     delete env.MFL_ALLOW_MOCK_SCORES;
     setNodeEnv('production');
 
-    const result = await loadScoreboardState(null);
+    const unsigned = await loadScoreboardState(null);
+    assert.equal(unsigned.source, 'error');
+    assert.equal(unsigned.matchups.length, 0);
+    assert.equal(unsigned.authRequired, true);
+    assert.equal(unsigned.message, AUTH_REQUIRED_SCORES_MESSAGE);
 
+    const expired = await loadScoreboardState('stale-session');
+    assert.equal(expired.source, 'error');
+    assert.equal(expired.authRequired, true);
+    assert.equal(expired.message, SESSION_EXPIRED_SCORES_MESSAGE);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv();
+  }
+});
+
+test('loadScoreboardState keeps a non-auth error when upstream fails without 401', async () => {
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = (async () => {
+    return new Response('upstream down', { status: 502, headers: { 'content-type': 'text/plain' } });
+  }) as typeof fetch;
+
+  try {
+    delete (process.env as Record<string, string | undefined>).MFL_PRIMARY_FRANCHISE_ID;
+    setNodeEnv('production');
+
+    const result = await loadScoreboardState('session-123');
     assert.equal(result.source, 'error');
-    assert.equal(result.matchups.length, 0);
+    assert.equal(result.authRequired, false);
     assert.equal(result.message, LIVE_SCORES_ERROR_MESSAGE);
+    assert.match(result.message, /refresh/i);
+    assert.equal(result.message.includes('sign in'), false);
   } finally {
     globalThis.fetch = originalFetch;
     restoreEnv();
@@ -934,4 +968,212 @@ test('live win chance treats null game clocks as yet-to-play instead of aborting
   assert.notEqual(chances.away, null);
   if (chances.home === null || chances.away === null) throw new Error('Expected win chances with null clocks.');
   assert.equal(chances.home + chances.away, 100);
+});
+
+function makePlayoffLiveScoringPayload() {
+  return {
+    liveScoring: {
+      week: '15',
+      matchup: [
+        makeMatchup('0004', '0008', { homeScore: '37.7', awayScore: '0.0', live: true }),
+        makeMatchup('0007', '0010', { homeScore: '0.0', awayScore: '12.2', live: true }),
+        makeMatchup('0009', '0002', { homeScore: '0.0', awayScore: '0.0' }),
+        makeMatchup('0012', '0003', { homeScore: '0.0', awayScore: '0.0' }),
+      ],
+      franchise: [
+        { id: '0001', score: '84.7', gameSecondsRemaining: '21600', playersYetToPlay: '6', playersCurrentlyPlaying: '0' },
+        { id: '0005', score: '0.0', gameSecondsRemaining: '36000', playersYetToPlay: '10', playersCurrentlyPlaying: '0' },
+        { id: '0006', score: '13.0', gameSecondsRemaining: '32400', playersYetToPlay: '9', playersCurrentlyPlaying: '0' },
+        { id: '0011', score: '39.9', gameSecondsRemaining: '32400', playersYetToPlay: '9', playersCurrentlyPlaying: '0' },
+      ],
+    },
+  };
+}
+
+function makePlayoffSchedulePayload() {
+  return {
+    schedule: {
+      weeklySchedule: [
+        {
+          week: '14',
+          matchup: [
+            makeMatchup('0001', '0002'),
+            makeMatchup('0003', '0004'),
+            makeMatchup('0005', '0006'),
+            makeMatchup('0007', '0008'),
+            makeMatchup('0009', '0010'),
+            makeMatchup('0011', '0012'),
+          ],
+        },
+        {
+          week: '15',
+          matchup: [
+            makeMatchup('0004', '0008'),
+            makeMatchup('0007', '0010'),
+            makeMatchup('0009', '0002'),
+            makeMatchup('0012', '0003'),
+          ],
+        },
+        { week: '16' },
+        { week: '17' },
+      ],
+    },
+  };
+}
+
+test('loadScoreboardState supports playoff weeks with 4 matchups and 4 bye teams', async () => {
+  const originalFetch = globalThis.fetch;
+  const leaguePayload = makeLeaguePayload();
+  const livePayload = makePlayoffLiveScoringPayload();
+  const schedulePayload = makePlayoffSchedulePayload();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    const type = url.searchParams.get('TYPE');
+
+    if (type === 'liveScoring') return createJsonResponse(livePayload);
+    if (type === 'league') return createJsonResponse(leaguePayload);
+    if (type === 'schedule') return createJsonResponse(schedulePayload);
+    if (type === 'myleagues') return createJsonResponse(makeMyLeaguesPayload());
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    delete (process.env as Record<string, string | undefined>).MFL_PRIMARY_FRANCHISE_ID;
+    const result = await loadScoreboardState('session-123');
+
+    assert.equal(result.source, 'live');
+    assert.equal(result.authRequired, false);
+    assert.equal(result.currentWeek, 15);
+    assert.equal(result.selectedWeek, 15);
+    assert.equal(result.matchups.length, 4);
+    assert.equal(result.byeTeams.length, 4);
+    assert.deepEqual(
+      result.byeTeams.map((team) => team.teamId).sort(),
+      ['0001', '0005', '0006', '0011'],
+    );
+    assert.equal(result.byeTeams.find((team) => team.teamId === '0001')?.score, 84.7);
+    assert.equal(result.availableWeeks.includes(16), true);
+    assert.equal(result.availableWeeks.includes(17), true);
+    assert.match(result.message, /on bye/i);
+    assert.equal(result.message.toLowerCase().includes('sign in'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv();
+  }
+});
+
+test('loadScoreboardState handles unposted playoff weeks with zero matchups', async () => {
+  const originalFetch = globalThis.fetch;
+  const leaguePayload = makeLeaguePayload();
+  const livePayload = makePlayoffLiveScoringPayload();
+  const schedulePayload = makePlayoffSchedulePayload();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    const type = url.searchParams.get('TYPE');
+
+    if (type === 'liveScoring') return createJsonResponse(livePayload);
+    if (type === 'league') return createJsonResponse(leaguePayload);
+    if (type === 'schedule') return createJsonResponse(schedulePayload);
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    delete (process.env as Record<string, string | undefined>).MFL_PRIMARY_FRANCHISE_ID;
+    const week16 = await loadScoreboardState('session-123', '16');
+    const week17 = await loadScoreboardState('session-123', '17');
+
+    assert.equal(week16.source, 'schedule');
+    assert.equal(week16.matchups.length, 0);
+    assert.equal(week16.byeTeams.length, 0);
+    assert.equal(week16.authRequired, false);
+    assert.equal(week16.availableWeeks.length, 4);
+    assert.match(week16.message, /no matchups/i);
+
+    assert.equal(week17.source, 'schedule');
+    assert.equal(week17.matchups.length, 0);
+    assert.equal(week17.availableWeeks.includes(15), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv();
+  }
+});
+
+test('loadScoreboardState still supports regular-season 6-matchup weeks', async () => {
+  const originalFetch = globalThis.fetch;
+  const leaguePayload = makeLeaguePayload();
+  const livePayload = makeLiveScoringPayload();
+  const schedulePayload = makeSchedulePayload();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    const type = url.searchParams.get('TYPE');
+
+    if (type === 'liveScoring') return createJsonResponse(livePayload);
+    if (type === 'league') return createJsonResponse(leaguePayload);
+    if (type === 'schedule') return createJsonResponse(schedulePayload);
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    delete (process.env as Record<string, string | undefined>).MFL_PRIMARY_FRANCHISE_ID;
+    const result = await loadScoreboardState('session-123');
+
+    assert.equal(result.source, 'live');
+    assert.equal(result.matchups.length, 6);
+    assert.equal(result.byeTeams.length, 0);
+    assert.equal(result.authRequired, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv();
+  }
+});
+
+test('resolvePrimaryFranchiseId pads short numeric franchise ids from myleagues', async () => {
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.searchParams.get('TYPE') === 'myleagues') {
+      return createJsonResponse({
+        leagues: {
+          league: [{ league_id: '35743', franchise_id: '4', franchise_name: 'The Ashy Elbows' }],
+        },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const resolved = await resolvePrimaryFranchiseId('session-123');
+    assert.equal(resolved?.franchiseId, '0004');
+    assert.equal(resolved?.source, 'authenticated');
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv();
+  }
+});
+
+test('resolveAuthenticatedSession treats rejected cookies as signed out', async () => {
+  const originalFetch = globalThis.fetch;
+
+  assert.equal(hasNonEmptySessionCookie(null), false);
+  assert.equal(hasNonEmptySessionCookie(''), false);
+  assert.equal(hasNonEmptySessionCookie('  '), false);
+  assert.equal(hasNonEmptySessionCookie('tok'), true);
+
+  globalThis.fetch = (async () => new Response('denied', { status: 401 })) as typeof fetch;
+  try {
+    assert.equal(await resolveAuthenticatedSession('stale'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  globalThis.fetch = (async () => createJsonResponse(makeLeaguePayload())) as typeof fetch;
+  try {
+    assert.equal(await resolveAuthenticatedSession('good'), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

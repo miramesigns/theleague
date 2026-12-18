@@ -152,7 +152,9 @@ function toLoginPayload(value: unknown): MflLoginCredentials | null {
 
   const record = value as Record<string, unknown>;
   const username = trimOrNull(record.username ?? record.userId ?? record.USERNAME);
-  const password = trimOrNull(record.password ?? record.PASSWORD);
+  // Do not trim passwords — leading/trailing spaces can be significant.
+  const passwordRaw = record.password ?? record.PASSWORD;
+  const password = typeof passwordRaw === 'string' && passwordRaw.length > 0 ? passwordRaw : null;
 
   if (!username || !password) {
     return null;

@@ -95,6 +95,36 @@ function MiniMatchupRow({
   );
 }
 
+function MiniByeRow({ team }: { team: MatchupTeam }) {
+  const label = compactTeamLabel(team);
+  return (
+    <div className="scoreboard-mini-bye" aria-label={`${label} on bye ${formatCompactScore(team.score)}`}>
+      <span className="scoreboard-mini-a">{label}</span>
+      <span className="scoreboard-mini-s">{formatCompactScore(team.score)}</span>
+      <span className="scoreboard-mini-b">BYE</span>
+    </div>
+  );
+}
+
+function ByeTeamCard({ team, isPrimary }: { team: MatchupTeam; isPrimary: boolean }) {
+  return (
+    <article className={`panel matchup-card bye-card${isPrimary ? ' primary' : ''}`}>
+      <div className="matchup-card-head">
+        <div>
+          <div className="eyebrow">{isPrimary ? 'My team · On bye' : 'On bye'}</div>
+          <div className="small muted">{team.status === 'Live' ? 'Live scoring' : team.status === 'Final' ? 'Final' : 'Scheduled'}</div>
+        </div>
+        <span className="tag bye">Bye</span>
+      </div>
+      <div className="bye-team-body">
+        <TeamNameWithRecord name={team.teamName} record={team.record} />
+        <div className="team-score">{formatScore(team.score)}</div>
+        <MatchupSummary team={team} showUnavailableChance />
+      </div>
+    </article>
+  );
+}
+
 export function ScoreBoard({
   source,
   message,
@@ -102,7 +132,9 @@ export function ScoreBoard({
   selectedWeek,
   availableWeeks,
   matchups,
+  byeTeams,
   primaryFranchiseId,
+  authRequired,
 }: ScoresPageState) {
   const pillLabel =
     source === 'live'
@@ -111,15 +143,19 @@ export function ScoreBoard({
         ? 'Results'
         : source === 'schedule'
           ? 'Schedule'
-          : 'Live unavailable';
+          : authRequired
+            ? 'Sign in required'
+            : 'Unavailable';
 
   const weekHrefBase = selectedWeek ?? currentWeek ?? 0;
+  const hasWeekPicker = currentWeek !== null && selectedWeek !== null && availableWeeks.length > 0;
+  const safeByeTeams = byeTeams ?? [];
 
   return (
     <section className="grid scores-view">
       <div className="banner scores-banner scoreboard-banner">
         <div className="scoreboard-week-row">
-          {currentWeek !== null && selectedWeek !== null && availableWeeks.length > 0 ? (
+          {hasWeekPicker ? (
             <div className="scoreboard-week-picker">
               <WeekPicker availableWeeks={availableWeeks} currentWeek={currentWeek} selectedWeek={selectedWeek} />
             </div>
@@ -134,7 +170,7 @@ export function ScoreBoard({
           <AutoRefresh />
         </div>
 
-        {matchups.length > 0 ? (
+        {matchups.length > 0 || safeByeTeams.length > 0 ? (
           <div className="scoreboard-week-summary" role="list" aria-label="Week matchup summary">
             {matchups.map((matchup, index) => {
               const href = `/scores/week/${weekHrefBase}/matchup/${matchup.hrefFranchiseId}`;
@@ -148,17 +184,32 @@ export function ScoreBoard({
                 </div>
               );
             })}
+            {safeByeTeams.map((team) => (
+              <div key={`bye-${team.teamId}`} role="listitem" className="scoreboard-week-summary-cell bye">
+                <MiniByeRow team={team} />
+              </div>
+            ))}
           </div>
         ) : null}
       </div>
 
       {source === 'error' ? (
-        <div className="banner login-state error" role="alert">
+        <div className={`banner login-state error`} role="alert">
           <div>
-            <div className="small" style={{ fontWeight: 700 }}>Live data could not be loaded.</div>
-            <div className="small muted">Use the header Sign in button, then refresh this page.</div>
+            <div className="small" style={{ fontWeight: 700 }}>
+              {authRequired ? 'Sign in required' : 'Scores could not be loaded'}
+            </div>
+            <div className="small muted">{message}</div>
           </div>
-          <Link className="button primary" href="/?auth=open">Sign in</Link>
+          {authRequired ? (
+            <Link className="button primary" href="/?auth=open">
+              Sign in
+            </Link>
+          ) : (
+            <Link className="button primary" href={hasWeekPicker ? `/scores?week=${selectedWeek}` : '/scores'}>
+              Refresh
+            </Link>
+          )}
         </div>
       ) : null}
 
@@ -199,15 +250,32 @@ export function ScoreBoard({
             );
           })}
         </div>
-      ) : source === 'error' ? null : (
-        <div className="banner login-state error" role="alert">
-          <div>
-            <div className="small" style={{ fontWeight: 700 }}>No matchups could be rendered.</div>
-            <div className="small muted">The selected week did not match the expected 12-team / 6-matchup shape.</div>
+      ) : null}
+
+      {safeByeTeams.length > 0 ? (
+        <div className="bye-list" aria-label="Teams on bye">
+          <div className="bye-list-heading">
+            <div className="eyebrow">On bye</div>
+            <div className="small muted">Playoff bye week — scoring still updates from MFL</div>
           </div>
-          <Link className="button primary" href="/?auth=open">Sign in</Link>
+          {safeByeTeams.map((team) => (
+            <ByeTeamCard
+              key={team.teamId}
+              team={team}
+              isPrimary={Boolean(primaryFranchiseId && team.teamId === primaryFranchiseId)}
+            />
+          ))}
         </div>
-      )}
+      ) : null}
+
+      {source !== 'error' && matchups.length === 0 && safeByeTeams.length === 0 ? (
+        <div className="banner login-state" role="status">
+          <div>
+            <div className="small" style={{ fontWeight: 700 }}>No matchups posted yet</div>
+            <div className="small muted">{message || 'Check back once MFL publishes this week’s slate.'}</div>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

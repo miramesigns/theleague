@@ -9,6 +9,7 @@ import { BottomTabs } from '@/components/bottom-tabs';
 import { PullToRefresh } from '@/components/pull-to-refresh';
 import { Toaster } from '@/components/ui/sonner';
 import { getMflSessionCookieValue } from '@/lib/mfl-session';
+import { resolveAuthenticatedSession } from '@/lib/mfl-session-validity';
 import { Geist } from 'next/font/google';
 import { cn } from '@/lib/utils';
 
@@ -41,7 +42,8 @@ export const viewport: Viewport = {
 };
 
 export default async function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
-  const authenticated = Boolean(await getMflSessionCookieValue());
+  const sessionCookieValue = await getMflSessionCookieValue();
+  const authenticated = await resolveAuthenticatedSession(sessionCookieValue);
 
   return (
     <html lang="en" className={cn('dark font-sans', geist.variable)}>

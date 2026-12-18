@@ -6,12 +6,13 @@ import {
   isPublicCompanionPath,
   unauthenticatedDestination,
 } from './lib/access-control';
-import { MFL_SESSION_COOKIE_NAME } from './lib/mfl-session-constants';
+import { hasNonEmptySessionCookie, MFL_SESSION_COOKIE_NAME } from './lib/mfl-session-constants';
 
 export function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
+  const sessionCookieValue = request.cookies.get(MFL_SESSION_COOKIE_NAME)?.value;
 
-  if (isPublicCompanionPath(pathname) || request.cookies.has(MFL_SESSION_COOKIE_NAME)) {
+  if (isPublicCompanionPath(pathname) || hasNonEmptySessionCookie(sessionCookieValue)) {
     return NextResponse.next();
   }
 
