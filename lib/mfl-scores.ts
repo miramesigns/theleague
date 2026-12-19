@@ -8,8 +8,13 @@ import {
 } from './mfl-live-stats.ts';
 import { loadFranchiseRecords } from './mfl-standings.ts';
 
-const LIVE_SCORES_ERROR_MESSAGE = 'Live data could not be loaded. Please sign in on the More tab and try again.';
+const LIVE_SCORES_ERROR_MESSAGE = 'Live data could not be loaded. Please refresh and try again.';
+const AUTH_REQUIRED_SCORES_MESSAGE =
+  'Sign in with your MyFantasyLeague account to load live scores.';
+const SESSION_EXPIRED_SCORES_MESSAGE =
+  'Your MFL session expired or was rejected. Sign in again, then refresh.';
 const MATCHUP_ERROR_MESSAGE = 'Matchup details could not be loaded. Please refresh and try again.';
+const UNPOSTED_WEEK_MESSAGE = 'No matchups have been posted for this week yet.';
 
 export type ScoresSource = 'live' | 'results' | 'schedule' | 'error';
 
@@ -71,7 +76,16 @@ export type ScoresPageState = {
   selectedWeek: number | null;
   availableWeeks: number[];
   matchups: MatchupCard[];
+  /** Playoff (or other) franchises listed outside H2H matchups by MFL. */
+  byeTeams: MatchupTeam[];
   primaryFranchiseId: string | null;
+  /** When true, the Scores UI should offer Sign in — not for parse/network failures. */
+  authRequired: boolean;
+};
+
+type ParsedWeekSlate = {
+  matchups: MatchupCard[];
+  byeTeams: MatchupTeam[];
 };
 
 export type MatchupDetailState = {
@@ -187,10 +201,23 @@ function toJsonArray(value: unknown): Record<string, unknown>[] {
 
 function normalizeFranchiseId(value: unknown): string | null {
   const text = extractText(value);
-  return /^\d{4}$/.test(text) ? text : null;
+  if (!text) {
+    return null;
+  }
+
+  const digits = text.replace(/\D/g, '');
+  if (!digits) {
+    return null;
+  }
+
+  const padded = digits.padStart(4, '0');
+  return /^\d{4}$/.test(padded) ? padded : null;
 }
 
-function buildErrorState(message = LIVE_SCORES_ERROR_MESSAGE): ScoresPageState {
+function buildErrorState(
+  message = LIVE_SCORES_ERROR_MESSAGE,
+  options: { authRequired?: boolean } = {},
+): ScoresPageState {
   return {
     source: 'error',
     message,
@@ -198,8 +225,17 @@ function buildErrorState(message = LIVE_SCORES_ERROR_MESSAGE): ScoresPageState {
     selectedWeek: null,
     availableWeeks: [],
     matchups: [],
+    byeTeams: [],
     primaryFranchiseId: null,
+    authRequired: options.authRequired ?? false,
   };
+}
+
+function logScoresFailure(
+  reason: string,
+  details: Record<string, unknown> = {},
+): void {
+  console.error('[mfl-scores]', reason, details);
 }
 
 function buildDetailErrorState(message = MATCHUP_ERROR_MESSAGE): MatchupDetailState {
@@ -248,7 +284,11 @@ function parseLeagueNames(leaguePayload: unknown): Map<string, FranchiseNameEntr
 
   for (const franchise of franchises) {
     const attrs = toRecord(franchise['@attributes']);
-    const id = extractText(franchise.id) || extractText(attrs?.id);
+    const id =
+      normalizeFranchiseId(franchise.id) ||
+      normalizeFranchiseId(attrs?.id) ||
+      extractText(franchise.id) ||
+      extractText(attrs?.id);
     if (!id) {
       return null;
     }
@@ -335,8 +375,8 @@ function parseFranchiseIdParam(franchiseId: string | null | undefined): string |
     return null;
   }
 
-  const normalized = franchiseId.trim();
-  return /^\d{4}$/.test(normalized) ? normalized : 'invalid';
+  const normalized = normalizeFranchiseId(franchiseId.trim());
+  return normalized ?? 'invalid';
 }
 
 function parsePlayerGroup(status: unknown): MatchupPlayer['status'] {
@@ -943,8 +983,9 @@ function parseMatchupTeam(
   projectionsById: Map<string, number>,
   source: ScoresSource,
   liveStatsById: Map<string, MflLiveStatBag> = new Map(),
+  options: { allowMissingScore?: boolean; forceByeStatus?: boolean } = {},
 ): MatchupTeam | null {
-  const teamId = extractText(franchise.id);
+  const teamId = normalizeFranchiseId(franchise.id) ?? extractText(franchise.id);
   if (!teamId) {
     return null;
   }
@@ -958,9 +999,23 @@ function parseMatchupTeam(
   const players = parseMatchupPlayers(franchise, playersById, projectionsById, source, liveStatsById);
   const summary = deriveStarterPhaseSummary(franchise, players, source);
 
-  if ((source === 'live' || source === 'results') && score === null) {
+  if ((source === 'live' || source === 'results') && score === null && !options.allowMissingScore) {
     return null;
   }
+
+  const status: MatchupTeam['status'] = options.forceByeStatus
+    ? source === 'live'
+      ? determineLiveStatus(franchise, summary)
+      : source === 'results'
+        ? 'Final'
+        : 'Scheduled'
+    : source === 'live'
+      ? determineLiveStatus(franchise, summary)
+      : source === 'results'
+        ? 'Final'
+        : score !== null || result !== null
+          ? 'Final'
+          : 'Scheduled';
 
   return {
     teamId,
@@ -970,20 +1025,18 @@ function parseMatchupTeam(
     isHome,
     score,
     result,
-    status:
-      source === 'live'
-        ? determineLiveStatus(franchise, summary)
-        : source === 'results'
-          ? 'Final'
-          : score !== null || result !== null
-            ? 'Final'
-            : 'Scheduled',
+    status,
     players,
     summary,
   };
 }
 
-function parseMatchupCards(
+/**
+ * Parse H2H matchups (1–6) plus optional top-level bye franchises.
+ * Empty matchup lists are valid (unposted playoff weeks).
+ * Returns null only for malformed H2H rows (wrong franchise count, dupes, missing scores).
+ */
+function parseWeekSlate(
   weekRecord: Record<string, unknown> | null | undefined,
   namesById: Map<string, FranchiseNameEntry>,
   playersById: Map<string, NamedPlayer>,
@@ -992,13 +1045,13 @@ function parseMatchupCards(
   simulationWeek: number,
   statProjections: MflStatProjections = emptyStatProjections(),
   liveStatsById: Map<string, MflLiveStatBag> = new Map(),
-): MatchupCard[] | null {
+): ParsedWeekSlate | null {
   if (!weekRecord) {
     return null;
   }
 
   const matchups = toJsonArray(weekRecord.matchup);
-  if (matchups.length !== 6) {
+  if (matchups.length > 6) {
     return null;
   }
 
@@ -1042,7 +1095,56 @@ function parseMatchupCards(
     });
   }
 
-  return seenTeamIds.size === 12 ? matchupCards : null;
+  // Top-level `franchise` entries are MFL's bye / unpaired teams (playoffs).
+  // When there are no matchups yet, treat them as "unposted" rather than byes.
+  const byeTeams: MatchupTeam[] = [];
+  if (matchupCards.length > 0) {
+    for (const franchise of toJsonArray(weekRecord.franchise)) {
+      const team = parseMatchupTeam(
+        franchise,
+        namesById,
+        playersById,
+        projectionsById,
+        source,
+        liveStatsById,
+        { allowMissingScore: true, forceByeStatus: true },
+      );
+      if (!team || seenTeamIds.has(team.teamId)) {
+        continue;
+      }
+
+      seenTeamIds.add(team.teamId);
+      team.summary.winChance = null;
+      team.summary.winChanceMode = 'unavailable';
+      byeTeams.push(team);
+    }
+  }
+
+  return { matchups: matchupCards, byeTeams };
+}
+
+/** @deprecated Prefer parseWeekSlate — kept for call sites that only need matchup cards. */
+function parseMatchupCards(
+  weekRecord: Record<string, unknown> | null | undefined,
+  namesById: Map<string, FranchiseNameEntry>,
+  playersById: Map<string, NamedPlayer>,
+  projectionsById: Map<string, number>,
+  source: ScoresSource,
+  simulationWeek: number,
+  statProjections: MflStatProjections = emptyStatProjections(),
+  liveStatsById: Map<string, MflLiveStatBag> = new Map(),
+): MatchupCard[] | null {
+  const slate = parseWeekSlate(
+    weekRecord,
+    namesById,
+    playersById,
+    projectionsById,
+    source,
+    simulationWeek,
+    statProjections,
+    liveStatsById,
+  );
+  return slate ? slate.matchups : null;
 }
 
 function findMatchupIndex(matchups: MatchupCard[], primaryFranchiseId: string | null): number {
@@ -1093,17 +1195,67 @@ function attachFranchiseRecords(matchups: MatchupCard[], recordsById: Map<string
   }));
 }
 
+function attachByeTeamRecords(byeTeams: MatchupTeam[], recordsById: Map<string, string>): MatchupTeam[] {
+  if (recordsById.size === 0) {
+    return byeTeams;
+  }
+
+  return byeTeams.map((team) => withTeamRecord(team, recordsById));
+}
+
+function promotePrimaryByeTeam(byeTeams: MatchupTeam[], primaryFranchiseId: string | null): MatchupTeam[] {
+  if (!primaryFranchiseId || byeTeams.length === 0) {
+    return byeTeams;
+  }
+
+  const primaryIndex = byeTeams.findIndex((team) => team.teamId === primaryFranchiseId);
+  if (primaryIndex <= 0) {
+    return byeTeams;
+  }
+
+  const promoted = [...byeTeams];
+  const [primary] = promoted.splice(primaryIndex, 1);
+  promoted.unshift(primary);
+  return promoted;
+}
+
 function buildSuccessState(args: {
   source: Exclude<ScoresSource, 'error'>;
   currentWeek: number;
   selectedWeek: number;
   availableWeeks: number[];
   matchups: MatchupCard[];
+  byeTeams?: MatchupTeam[];
   primaryFranchiseId: string | null;
   recordsById?: Map<string, string>;
 }): ScoresPageState {
-  const { source, currentWeek, selectedWeek, availableWeeks, matchups, primaryFranchiseId, recordsById } = args;
-  const withRecords = attachFranchiseRecords(matchups, recordsById ?? new Map());
+  const {
+    source,
+    currentWeek,
+    selectedWeek,
+    availableWeeks,
+    matchups,
+    byeTeams = [],
+    primaryFranchiseId,
+    recordsById,
+  } = args;
+  const records = recordsById ?? new Map();
+  const withRecords = attachFranchiseRecords(matchups, records);
+  const withByeRecords = promotePrimaryByeTeam(attachByeTeamRecords(byeTeams, records), primaryFranchiseId);
+
+  const baseMessage =
+    source === 'live'
+      ? `Week ${selectedWeek} · Live MFL scoring`
+      : source === 'results'
+        ? `Week ${selectedWeek} · Final weekly results`
+        : `Week ${selectedWeek} · Scheduled matchup slate`;
+
+  const message =
+    matchups.length === 0
+      ? `Week ${selectedWeek} · ${UNPOSTED_WEEK_MESSAGE}`
+      : withByeRecords.length > 0
+        ? `${baseMessage} · ${withByeRecords.length} on bye`
+        : baseMessage;
 
   return {
     source,
@@ -1111,14 +1263,41 @@ function buildSuccessState(args: {
     selectedWeek,
     availableWeeks,
     matchups: promotePrimaryMatchup(withRecords, primaryFranchiseId),
+    byeTeams: withByeRecords,
     primaryFranchiseId,
-    message:
-      source === 'live'
-        ? `Week ${selectedWeek} · Live MFL scoring`
-        : source === 'results'
-          ? `Week ${selectedWeek} · Final weekly results`
-          : `Week ${selectedWeek} · Scheduled matchup slate`,
+    authRequired: false,
+    message,
   };
+}
+
+function buildParseFailureState(args: {
+  selectedWeek: number;
+  currentWeek: number;
+  availableWeeks: number[];
+  primaryFranchiseId: string | null;
+  detail: string;
+}): ScoresPageState {
+  return {
+    ...buildErrorState(
+      `Week ${args.selectedWeek} scores could not be loaded. ${args.detail}`,
+      { authRequired: false },
+    ),
+    currentWeek: args.currentWeek,
+    selectedWeek: args.selectedWeek,
+    availableWeeks: args.availableWeeks,
+    primaryFranchiseId: args.primaryFranchiseId,
+  };
+}
+
+function authFailureState(sessionCookieValue: string | null): ScoresPageState {
+  if (sessionCookieValue?.trim()) {
+    return buildErrorState(SESSION_EXPIRED_SCORES_MESSAGE, { authRequired: true });
+  }
+  return buildErrorState(AUTH_REQUIRED_SCORES_MESSAGE, { authRequired: true });
+}
+
+function isAuthStatus(status: number): boolean {
+  return status === 401 || status === 403;
 }
 
 export async function resolvePrimaryFranchiseId(sessionCookieValue: string | null): Promise<PrimaryFranchiseResolution> {
@@ -1220,7 +1399,7 @@ function parseSelectedMatchup(
   statProjections: MflStatProjections = emptyStatProjections(),
   liveStatsById: Map<string, MflLiveStatBag> = new Map(),
 ): MatchupCard | null {
-  const matchups = parseMatchupCards(
+  const slate = parseWeekSlate(
     weekRecord,
     namesById,
     playersById,
@@ -1230,11 +1409,11 @@ function parseSelectedMatchup(
     statProjections,
     liveStatsById,
   );
-  if (!matchups) {
+  if (!slate) {
     return null;
   }
 
-  return matchups.find((matchup) => matchup.home.teamId === franchiseId || matchup.away.teamId === franchiseId) || null;
+  return slate.matchups.find((matchup) => matchup.home.teamId === franchiseId || matchup.away.teamId === franchiseId) || null;
 }
 
 export async function loadScoresPageState(
@@ -1253,7 +1432,23 @@ export async function loadScoresPageState(
     ]);
 
     if (!liveScoringResponse.ok || !leagueResponse.ok || !scheduleResponse.ok) {
-      return buildErrorState();
+      const statuses = {
+        liveScoring: liveScoringResponse.status,
+        league: leagueResponse.status,
+        schedule: scheduleResponse.status,
+      };
+      logScoresFailure('upstream export failed', statuses);
+
+      const authFailure =
+        isAuthStatus(liveScoringResponse.status) ||
+        isAuthStatus(leagueResponse.status) ||
+        isAuthStatus(scheduleResponse.status);
+
+      if (authFailure || !sessionCookieValue?.trim()) {
+        return authFailureState(sessionCookieValue);
+      }
+
+      return buildErrorState(LIVE_SCORES_ERROR_MESSAGE, { authRequired: false });
     }
 
     const [livePayload, leaguePayload, schedulePayload, playersPayload, projectedScoresPayload] = await Promise.all([
@@ -1271,29 +1466,38 @@ export async function loadScoresPageState(
     const liveScoringRecord = toRecord(toRecord(livePayload)?.liveScoring);
     const currentWeek = safeWeek(liveScoringRecord?.week);
     const requestedWeek = parseWeekParam(requestedWeekParam);
+    const primaryFranchiseId = primaryResolution?.franchiseId ?? null;
 
     if (!namesById || !schedule || currentWeek === null || !schedule.weekMap.has(currentWeek)) {
-      return buildErrorState();
+      logScoresFailure('league/schedule/current-week parse failed', {
+        hasNames: Boolean(namesById),
+        hasSchedule: Boolean(schedule),
+        currentWeek,
+      });
+      return buildErrorState(LIVE_SCORES_ERROR_MESSAGE, { authRequired: false });
     }
 
     if (requestedWeek === 'invalid') {
       return {
-        ...buildErrorState(`Invalid week selection. Use a week between ${schedule.weeks[0]} and ${schedule.weeks[schedule.weeks.length - 1]}.`),
+        ...buildErrorState(
+          `Invalid week selection. Use a week between ${schedule.weeks[0]} and ${schedule.weeks[schedule.weeks.length - 1]}.`,
+          { authRequired: false },
+        ),
         currentWeek,
         selectedWeek: currentWeek,
         availableWeeks: schedule.weeks,
-        primaryFranchiseId: primaryResolution?.franchiseId ?? null,
+        primaryFranchiseId,
       };
     }
 
     const selectedWeek = requestedWeek ?? currentWeek;
     if (!schedule.weekMap.has(selectedWeek)) {
       return {
-        ...buildErrorState(`Week ${selectedWeek} is outside the available schedule.`),
+        ...buildErrorState(`Week ${selectedWeek} is outside the available schedule.`, { authRequired: false }),
         currentWeek,
         selectedWeek: currentWeek,
         availableWeeks: schedule.weeks,
-        primaryFranchiseId: primaryResolution?.franchiseId ?? null,
+        primaryFranchiseId,
       };
     }
 
@@ -1308,16 +1512,25 @@ export async function loadScoresPageState(
         : null;
       const weekProjectionsById = parseProjectedScores(weekProjectedScoresPayload);
       const liveProjectionsById = weekProjectionsById.size > 0 ? weekProjectionsById : projectionsById;
-      const liveMatchups = parseMatchupCards(liveScoring, namesById, playersById, liveProjectionsById, 'live', selectedWeek, statProjections);
+      const liveSlate = parseWeekSlate(
+        liveScoring,
+        namesById,
+        playersById,
+        liveProjectionsById,
+        'live',
+        selectedWeek,
+        statProjections,
+      );
 
-      if (liveMatchups) {
+      if (liveSlate) {
         return buildSuccessState({
           source: 'live',
           currentWeek,
           selectedWeek,
           availableWeeks: schedule.weeks,
-          matchups: liveMatchups,
-          primaryFranchiseId: primaryResolution?.franchiseId ?? null,
+          matchups: liveSlate.matchups,
+          byeTeams: liveSlate.byeTeams,
+          primaryFranchiseId,
           recordsById,
         });
       }
@@ -1326,22 +1539,30 @@ export async function loadScoresPageState(
       if (resultsResponse.ok) {
         const resultsPayload = await resultsResponse.json();
         const resultsRecord = toRecord(toRecord(resultsPayload)?.weeklyResults);
-        const resultsMatchups = parseMatchupCards(resultsRecord, namesById, playersById, projectionsById, 'results', selectedWeek);
+        const resultsSlate = parseWeekSlate(resultsRecord, namesById, playersById, projectionsById, 'results', selectedWeek);
 
-        if (resultsMatchups) {
+        if (resultsSlate) {
           return buildSuccessState({
             source: 'results',
             currentWeek,
             selectedWeek,
             availableWeeks: schedule.weeks,
-            matchups: resultsMatchups,
-            primaryFranchiseId: primaryResolution?.franchiseId ?? null,
+            matchups: resultsSlate.matchups,
+            byeTeams: resultsSlate.byeTeams,
+            primaryFranchiseId,
             recordsById,
           });
         }
       }
 
-      return buildErrorState();
+      logScoresFailure('current-week slate parse failed', { selectedWeek, resultsStatus: resultsResponse.status });
+      return buildParseFailureState({
+        selectedWeek,
+        currentWeek,
+        availableWeeks: schedule.weeks,
+        primaryFranchiseId,
+        detail: 'MFL returned an unexpected matchup shape for this week.',
+      });
     }
 
     if (selectedWeek < currentWeek) {
@@ -1349,40 +1570,70 @@ export async function loadScoresPageState(
       if (resultsResponse.ok) {
         const resultsPayload = await resultsResponse.json();
         const resultsRecord = toRecord(toRecord(resultsPayload)?.weeklyResults);
-        const resultsMatchups = parseMatchupCards(resultsRecord, namesById, playersById, projectionsById, 'results', selectedWeek);
+        const resultsSlate = parseWeekSlate(resultsRecord, namesById, playersById, projectionsById, 'results', selectedWeek);
 
-        if (resultsMatchups) {
+        if (resultsSlate) {
           return buildSuccessState({
             source: 'results',
             currentWeek,
             selectedWeek,
             availableWeeks: schedule.weeks,
-            matchups: resultsMatchups,
-            primaryFranchiseId: primaryResolution?.franchiseId ?? null,
+            matchups: resultsSlate.matchups,
+            byeTeams: resultsSlate.byeTeams,
+            primaryFranchiseId,
             recordsById,
           });
         }
       }
 
-      const scheduleMatchups = parseMatchupCards(schedule.weekMap.get(selectedWeek), namesById, playersById, projectionsById, 'schedule', selectedWeek);
-      if (scheduleMatchups) {
+      const scheduleSlate = parseWeekSlate(
+        schedule.weekMap.get(selectedWeek),
+        namesById,
+        playersById,
+        projectionsById,
+        'schedule',
+        selectedWeek,
+      );
+      if (scheduleSlate) {
         return buildSuccessState({
           source: 'schedule',
           currentWeek,
           selectedWeek,
           availableWeeks: schedule.weeks,
-          matchups: scheduleMatchups,
-          primaryFranchiseId: primaryResolution?.franchiseId ?? null,
+          matchups: scheduleSlate.matchups,
+          byeTeams: scheduleSlate.byeTeams,
+          primaryFranchiseId,
           recordsById,
         });
       }
 
-      return buildErrorState();
+      logScoresFailure('past-week slate parse failed', { selectedWeek, resultsStatus: resultsResponse.status });
+      return buildParseFailureState({
+        selectedWeek,
+        currentWeek,
+        availableWeeks: schedule.weeks,
+        primaryFranchiseId,
+        detail: 'Weekly results could not be parsed for this week.',
+      });
     }
 
-    const scheduleMatchups = parseMatchupCards(schedule.weekMap.get(selectedWeek), namesById, playersById, projectionsById, 'schedule', selectedWeek);
-    if (!scheduleMatchups) {
-      return buildErrorState();
+    const scheduleSlate = parseWeekSlate(
+      schedule.weekMap.get(selectedWeek),
+      namesById,
+      playersById,
+      projectionsById,
+      'schedule',
+      selectedWeek,
+    );
+    if (!scheduleSlate) {
+      logScoresFailure('future-week schedule parse failed', { selectedWeek });
+      return buildParseFailureState({
+        selectedWeek,
+        currentWeek,
+        availableWeeks: schedule.weeks,
+        primaryFranchiseId,
+        detail: 'The scheduled slate could not be parsed for this week.',
+      });
     }
 
     return buildSuccessState({
@@ -1390,12 +1641,17 @@ export async function loadScoresPageState(
       currentWeek,
       selectedWeek,
       availableWeeks: schedule.weeks,
-      matchups: scheduleMatchups,
-      primaryFranchiseId: primaryResolution?.franchiseId ?? null,
+      matchups: scheduleSlate.matchups,
+      byeTeams: scheduleSlate.byeTeams,
+      primaryFranchiseId,
       recordsById,
     });
-  } catch {
-    return buildErrorState();
+  } catch (error) {
+    logScoresFailure('unexpected exception', {
+      name: error instanceof Error ? error.name : 'unknown',
+      message: error instanceof Error ? error.message : 'unknown',
+    });
+    return buildErrorState(LIVE_SCORES_ERROR_MESSAGE, { authRequired: false });
   }
 }
 
@@ -1497,6 +1753,12 @@ export async function loadScoreboardState(
   return loadScoresPageState(sessionCookieValue, requestedWeekParam);
 }
 
-export { LIVE_SCORES_ERROR_MESSAGE, MATCHUP_ERROR_MESSAGE };
+export {
+  AUTH_REQUIRED_SCORES_MESSAGE,
+  LIVE_SCORES_ERROR_MESSAGE,
+  MATCHUP_ERROR_MESSAGE,
+  SESSION_EXPIRED_SCORES_MESSAGE,
+  UNPOSTED_WEEK_MESSAGE,
+};
 export type ScoreboardSource = ScoresSource;
 export type ScoreboardState = ScoresPageState;

@@ -10,6 +10,7 @@ import {
   buildMflHtmlLoginUrl,
   extractMflUserIdFromXml,
   normalizeSessionCookieValue,
+  readMflLoginCredentials,
   type MflFetchLike,
   type ResponseLike,
   extractMflSessionCookie,
@@ -19,6 +20,7 @@ import { POST as submitLogoutForm } from '../app/api/auth/logout/route.ts';
 import { getSessionCookieOptions } from '../app/api/auth/login/session-cookie.ts';
 import { hasSensitiveCredentialQueryKey } from '../app/more/query-cleanup.ts';
 import { buildLoginRedirectPath, describeLoginAuthState } from '../lib/mfl-auth.ts';
+import { hasNonEmptySessionCookie, probeMflSession } from '../lib/mfl-session-validity.ts';
 
 const loginConfig = {
   leagueId: '35743',
@@ -291,6 +293,59 @@ test('buildLoginRedirectPath keeps failures on the public landing gate', () => {
   assert.equal(buildLoginRedirectPath('missing'), '/?auth=missing');
   assert.equal(buildLoginRedirectPath('unavailable'), '/?auth=unavailable');
   assert.equal(buildLoginRedirectPath('cookie'), '/?auth=cookie');
+});
+
+test('readMflLoginCredentials preserves password spaces and special characters', async () => {
+  const spaced = await readMflLoginCredentials(
+    new Request('https://example.com/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: '  owner1  ', password: '  p@ss & "quote"  ' }),
+    }),
+  );
+  assert.deepEqual(spaced, { username: 'owner1', password: '  p@ss & "quote"  ' });
+
+  const form = await readMflLoginCredentials(
+    new Request('https://example.com/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ username: 'owner2', password: 'a&b=c+d' }),
+    }),
+  );
+  assert.deepEqual(form, { username: 'owner2', password: 'a&b=c+d' });
+});
+
+test('hasNonEmptySessionCookie rejects blank MFL_USER_ID values', () => {
+  assert.equal(hasNonEmptySessionCookie(undefined), false);
+  assert.equal(hasNonEmptySessionCookie(null), false);
+  assert.equal(hasNonEmptySessionCookie(''), false);
+  assert.equal(hasNonEmptySessionCookie('   '), false);
+  assert.equal(hasNonEmptySessionCookie('session-abc'), true);
+});
+
+test('probeMflSession rejects 401 cookies and accepts healthy league exports', async () => {
+  const originalFetch = globalThis.fetch;
+
+  assert.equal(await probeMflSession(null), false);
+  assert.equal(await probeMflSession(''), false);
+
+  globalThis.fetch = (async () => new Response('denied', { status: 401 })) as typeof fetch;
+  try {
+    assert.equal(await probeMflSession('stale-token'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ league: { name: 'The League' } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })) as typeof fetch;
+  try {
+    assert.equal(await probeMflSession('good-token'), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('logout form clears the companion-only MFL session and returns to scores', async () => {
